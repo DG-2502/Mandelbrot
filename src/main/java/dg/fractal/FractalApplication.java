@@ -2,14 +2,24 @@ package dg.fractal;
 
 import javafx.application.Application;
 import javafx.application.Platform;
-import javafx.scene.Group;
+import javafx.embed.swing.SwingFXUtils;
 import javafx.scene.Scene;
 import javafx.scene.canvas.Canvas;
+import javafx.scene.control.Label;
 import javafx.scene.image.PixelFormat;
 import javafx.scene.image.PixelWriter;
+import javafx.scene.image.WritableImage;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
+import javafx.scene.input.KeyCode;
 import javafx.scene.input.MouseButton;
+import javafx.scene.layout.VBox;
+import javafx.stage.FileChooser;
 import javafx.stage.Stage;
 
+import javax.imageio.ImageIO;
+import java.io.File;
+import java.io.IOException;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
@@ -26,7 +36,9 @@ public class FractalApplication extends Application {
     private final RenderThrottle renderThrottle = new RenderThrottle(this::tryStartRender,
             RENDER_DEBOUNCE_MILLIS);
     private Canvas canvas;
+    private Label viewLabel;
     private Fractal fractal;
+    private Stage stage;
     private PixelWriter pixelWriter;
     private ExecutorService renderExecutor;
     private double lastMouseX;
@@ -37,8 +49,13 @@ public class FractalApplication extends Application {
 
     @Override
     public void start(Stage stage) {
+        this.stage = stage;
         canvas = new Canvas(WIDTH, HEIGHT);
         pixelWriter = canvas.getGraphicsContext2D().getPixelWriter();
+        viewLabel = new Label();
+        viewLabel.setWrapText(true);
+        viewLabel.setMaxWidth(Double.MAX_VALUE);
+        viewLabel.setOnMouseClicked(event -> copyCoordinates());
         fractal = new Fractal(WIDTH, HEIGHT);
         renderExecutor = Executors.newSingleThreadExecutor(task -> {
             Thread thread = new Thread(task, "fractal-renderer");
@@ -51,6 +68,7 @@ public class FractalApplication extends Application {
                 lastMouseX = event.getX();
                 lastMouseY = event.getY();
                 fractal.setDraft(true);
+                updateViewLabel();
                 requestRender();
             }
         });
@@ -61,12 +79,14 @@ public class FractalApplication extends Application {
                 lastMouseX = event.getX();
                 lastMouseY = event.getY();
                 fractal.panPixels(deltaX, deltaY);
+                updateViewLabel();
                 requestRender();
             }
         });
         canvas.setOnMouseReleased(event -> {
             if (event.getButton() == MouseButton.PRIMARY) {
                 fractal.setDraft(false);
+                updateViewLabel();
                 requestRender();
             }
         });
@@ -74,31 +94,98 @@ public class FractalApplication extends Application {
             if (event.getDeltaY() != 0) {
                 double zoomFactor = Math.pow(1.15, event.getDeltaY() / 40.0);
                 fractal.zoomAt(zoomFactor, event.getX(), event.getY());
+                updateViewLabel();
                 requestRender();
             }
         });
 
-        // create a Group
-        Group group = new Group(canvas);
-
-        // create a scene
-        Scene scene = new Scene(group, WIDTH, HEIGHT);
+        VBox root = new VBox(canvas, viewLabel);
+        Scene scene = new Scene(root, WIDTH, HEIGHT + 36);
         canvas.widthProperty().bind(scene.widthProperty());
-        canvas.heightProperty().bind(scene.heightProperty());
+        canvas.heightProperty().bind(scene.heightProperty().subtract(viewLabel.heightProperty()));
         canvas.widthProperty().addListener((observable, oldValue, newValue) -> resizeViewport());
         canvas.heightProperty().addListener((observable, oldValue, newValue) -> resizeViewport());
+        scene.setOnKeyPressed(event -> {
+            KeyCode code = event.getCode();
+            if (code == KeyCode.R) {
+                fractal.setView(0.0, 0.0, 100.0);
+                fractal.setDraft(false);
+                updateViewLabel();
+                requestRender();
+            } else if (code == KeyCode.S) {
+                saveImage();
+            } else if (code == KeyCode.PLUS || code == KeyCode.ADD || code == KeyCode.EQUALS) {
+                zoomAtCenter(1.5);
+            } else if (code == KeyCode.MINUS || code == KeyCode.SUBTRACT) {
+                zoomAtCenter(1.0 / 1.5);
+            } else if (code.isDigitKey()) {
+                selectPreset(code.getName().charAt(code.getName().length() - 1) - '1');
+            }
+        });
 
-        // set the scene
-//        stage.setScene(scene);
-
-//        FXMLLoader fxmlLoader = new FXMLLoader(FractalApplication.class.getResource("fractal-view.fxml"));
-//        Scene scene = new Scene(fxmlLoader.load(), 800, 600);
-//        scene = new Scene(pane, 1000, 800);
         stage.setTitle("Fractal");
         stage.setScene(scene);
         stage.setResizable(true);
         stage.show();
+        updateViewLabel();
         requestRender();
+    }
+
+    private void updateViewLabel() {
+        if (viewLabel != null && fractal != null) {
+            viewLabel.setText(fractal.viewDescription() + " | Click to copy | R reset | +/- zoom | 1-5 presets | S save PNG");
+        }
+    }
+
+    private void copyCoordinates() {
+        ClipboardContent content = new ClipboardContent();
+        content.putString(fractal.viewDescription());
+        Clipboard.getSystemClipboard().setContent(content);
+    }
+
+    private void zoomAtCenter(double factor) {
+        fractal.zoomAt(factor, canvas.getWidth() / 2.0, canvas.getHeight() / 2.0);
+        updateViewLabel();
+        requestRender();
+    }
+
+    private void selectPreset(int index) {
+        double[][] presets = {
+                {0.0, 0.0, 100.0},
+                {-1.76877882519, 0.00173887554408, 1585714676},
+                {-0.743517833, 0.127094578, 113388},
+                {-0.343806077, -0.61127804, 2097031},
+                {-0.374004139, -0.659792175, 484254}
+        };
+        if (index < 0 || index >= presets.length) {
+            return;
+        }
+        fractal.setView(presets[index][0], presets[index][1], presets[index][2]);
+        fractal.setDraft(false);
+        updateViewLabel();
+        requestRender();
+    }
+
+    private void saveImage() {
+        FileChooser chooser = new FileChooser();
+        chooser.setTitle("Save Fractal Image");
+        chooser.getExtensionFilters().add(new FileChooser.ExtensionFilter("PNG image", "*.png"));
+        File file = chooser.showSaveDialog(stage);
+        if (file == null) {
+            return;
+        }
+        if (!file.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".png")) {
+            file = new File(file.getParentFile(), file.getName() + ".png");
+        }
+        int width = (int) Math.ceil(canvas.getWidth());
+        int height = (int) Math.ceil(canvas.getHeight());
+        WritableImage image = new WritableImage(width, height);
+        canvas.snapshot(null, image);
+        try {
+            ImageIO.write(SwingFXUtils.fromFXImage(image, null), "png", file);
+        } catch (IOException exception) {
+            viewLabel.setText("Unable to save image: " + exception.getMessage());
+        }
     }
 
     private void resizeViewport() {
@@ -106,6 +193,7 @@ public class FractalApplication extends Application {
         int height = (int) Math.floor(canvas.getHeight());
         pixelWriter = canvas.getGraphicsContext2D().getPixelWriter();
         if (fractal.resize(width, height)) {
+            updateViewLabel();
             requestRender();
         }
     }
@@ -142,13 +230,23 @@ public class FractalApplication extends Application {
             if (stopping) {
                 return;
             }
-            if (!fractal.isDraft()) {
-                paintFrame(fractal.renderProgressive());
+            boolean drafting = fractal.isDraft();
+            if (!drafting) {
+                int scale = fractal.progressiveScale();
+                while (scale > 1) {
+                    paintFrame(fractal.renderAtScale(scale, false));
+                    scale = Math.max(1, scale / 2);
+                    if (stopping) {
+                        return;
+                    }
+                }
                 if (stopping) {
                     return;
                 }
             }
-            Fractal.RenderedFrame frame = fractal.render();
+            Fractal.RenderedFrame frame = drafting
+                    ? fractal.render(true)
+                    : fractal.renderSuperSampled(2, false);
             paintFrame(frame);
         } catch (CancellationException | RejectedExecutionException ignored) {
         } finally {

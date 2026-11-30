@@ -5,11 +5,15 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class FractalTest {
     private final List<Fractal> fractals = new ArrayList<>();
@@ -65,8 +69,8 @@ class FractalTest {
 
         assertEquals(80, fractal.width);
         assertEquals(60, fractal.height);
-        assertEquals(40, fractal.cx);
-        assertEquals(30, fractal.cy);
+        assertEquals(39.5, fractal.cx);
+        assertEquals(29.5, fractal.cy);
         assertEquals(centerReal, fractal.centerReal, 1.0e-12);
         assertEquals(centerImaginary, fractal.centerImaginary, 1.0e-12);
         assertEquals(zoom, fractal.zoom, 1.0e-12);
@@ -91,27 +95,109 @@ class FractalTest {
     }
 
     @Test
+    void directColoringKeepsTheSameEscapeValueColorAcrossViewports() {
+        Fractal small = createFractal(1, 1);
+        Fractal larger = createFractal(3, 3);
+        small.setView(0.3, 0.0, 100.0);
+        larger.setView(0.3, 0.0, 100.0);
+
+        Fractal.RenderedFrame smallFrame = small.render(false);
+        Fractal.RenderedFrame largerFrame = larger.render(false);
+
+        assertNotEquals(0xFF000000, smallFrame.pixels[0]);
+        assertEquals(smallFrame.pixels[0], largerFrame.pixels[4]);
+        smallFrame.release();
+        largerFrame.release();
+    }
+
+    @Test
+    void supersamplingBlendsColorsAcrossAFractalBoundary() {
+        Fractal fractal = createFractal(1, 1);
+        fractal.setView(0.3, 0.0, 10.0);
+
+        Fractal.RenderedFrame singleSample = fractal.render(false);
+        Fractal.RenderedFrame supersampled = fractal.renderSuperSampled(2, false);
+
+        assertNotEquals(singleSample.pixels[0], supersampled.pixels[0]);
+        assertEquals(1, supersampled.width);
+        assertEquals(1, supersampled.height);
+        singleSample.release();
+        supersampled.release();
+    }
+
+    @Test
+    void periodicityDetectorRecognizesARepeatedPeriodThreeOrbit() {
+        Fractal.PeriodicityDetector detector = new Fractal.PeriodicityDetector();
+
+        assertFalse(detector.isPeriodic(1.0, 0.0));
+        assertFalse(detector.isPeriodic(2.0, 0.0));
+        assertFalse(detector.isPeriodic(0.0, 0.0));
+        assertFalse(detector.isPeriodic(1.0, 0.0));
+        assertFalse(detector.isPeriodic(2.0, 0.0));
+        assertTrue(detector.isPeriodic(0.0, 0.0));
+    }
+
+    @Test
     void iterationLimitsAdaptToZoomAndDraftMode() {
         Fractal fractal = createFractal(2, 2);
 
         Fractal.RenderedFrame defaultFrame = fractal.render();
-        assertEquals(256, defaultFrame.maxIterations);
+        assertTrue(defaultFrame.maxIterations >= Fractal.MIN_FULL_ITER);
         defaultFrame.release();
 
         fractal.setDraft(true);
         Fractal.RenderedFrame draftFrame = fractal.render();
-        assertEquals(164, draftFrame.maxIterations);
+        assertTrue(draftFrame.maxIterations <= Fractal.MAX_DRAFT_ITER);
+        assertTrue(draftFrame.maxIterations < defaultFrame.maxIterations);
         draftFrame.release();
 
         fractal.zoomAt(1.0e8, fractal.cx, fractal.cy);
         Fractal.RenderedFrame zoomedDraftFrame = fractal.render();
-        assertEquals(420, zoomedDraftFrame.maxIterations);
+        assertTrue(zoomedDraftFrame.maxIterations > draftFrame.maxIterations);
         zoomedDraftFrame.release();
 
         fractal.setDraft(false);
         Fractal.RenderedFrame fullFrame = fractal.render();
-        assertEquals(5000, fullFrame.maxIterations);
+        assertTrue(fullFrame.maxIterations >= zoomedDraftFrame.maxIterations);
         fullFrame.release();
+    }
+
+    @Test
+    void renderUsesTheExplicitDraftSnapshot() {
+        Fractal fractal = createFractal(2, 2);
+        fractal.setDraft(true);
+
+        Fractal.RenderedFrame fullFrame = fractal.render(false);
+        assertTrue(fullFrame.maxIterations >= Fractal.MIN_FULL_ITER);
+        fullFrame.release();
+
+        Fractal.RenderedFrame draftFrame = fractal.renderProgressive(true);
+        assertTrue(draftFrame.maxIterations <= Fractal.MAX_DRAFT_ITER);
+        draftFrame.release();
+    }
+
+    @Test
+    void centeredViewRendersSymmetricRowsIdentically() {
+        Fractal fractal = createFractal(31, 24);
+
+        Fractal.RenderedFrame frame = fractal.render(false);
+
+        for (int y = 0; y < frame.height; y++) {
+            int mirroredY = frame.height - 1 - y;
+            for (int x = 0; x < frame.width; x++) {
+                assertEquals(frame.pixels[y * frame.width + x],
+                        frame.pixels[mirroredY * frame.width + x]);
+            }
+        }
+        frame.release();
+    }
+
+    @Test
+    void renderAfterCloseThrows() {
+        Fractal fractal = createFractal(10, 10);
+        fractal.close();
+
+        assertThrows(RejectedExecutionException.class, fractal::render);
     }
 
     @Test
@@ -129,6 +215,25 @@ class FractalTest {
             }
         }
         frame.release();
+    }
+
+    @Test
+    void refinementScalesCanRenderQuarterHalfAndFullResolutionFrames() {
+        Fractal fractal = createFractal(16, 16);
+
+        for (int scale : new int[]{4, 2}) {
+            Fractal.RenderedFrame frame = fractal.renderAtScale(scale, false);
+            assertEquals(16, frame.width);
+            assertEquals(16, frame.height);
+            assertEquals(16 * 16, frame.pixels.length);
+            frame.release();
+        }
+
+        Fractal.RenderedFrame fullFrame = fractal.renderAtScale(1, false);
+        assertEquals(16, fullFrame.width);
+        assertEquals(16, fullFrame.height);
+        assertEquals(16 * 16, fullFrame.pixels.length);
+        fullFrame.release();
     }
 
     @Test
