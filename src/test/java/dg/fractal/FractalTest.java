@@ -1,13 +1,33 @@
 package dg.fractal;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 class FractalTest {
+    private final List<Fractal> fractals = new ArrayList<>();
+
+    private Fractal createFractal(int width, int height) {
+        Fractal fractal = new Fractal(width, height);
+        fractals.add(fractal);
+        return fractal;
+    }
+
+    @AfterEach
+    void closeRenderers() {
+        fractals.forEach(Fractal::close);
+    }
+
     @Test
     void draggingMovesTheViewInTheDirectionOfTheDrag() {
-        Fractal fractal = new Fractal(500, 500);
+        Fractal fractal = createFractal(500, 500);
 
         fractal.panPixels(100, 50);
 
@@ -17,7 +37,7 @@ class FractalTest {
 
     @Test
     void zoomKeepsTheComplexCoordinateUnderThePointerFixed() {
-        Fractal fractal = new Fractal(500, 500);
+        Fractal fractal = createFractal(500, 500);
         double pixelX = 320;
         double pixelY = 180;
         double realAtPointer = fractal.centerReal + (pixelX - fractal.cx) / fractal.zoom;
@@ -34,7 +54,7 @@ class FractalTest {
 
     @Test
     void resizingViewportPreservesTheCurrentFractalView() {
-        Fractal fractal = new Fractal(500, 500);
+        Fractal fractal = createFractal(500, 500);
         fractal.panPixels(75, -25);
         fractal.zoomAt(2.0, 320, 180);
         double centerReal = fractal.centerReal;
@@ -55,5 +75,74 @@ class FractalTest {
         assertEquals(80, frame.width);
         assertEquals(60, frame.height);
         assertEquals(80 * 60, frame.pixels.length);
+        frame.release();
+    }
+
+    @Test
+    void cardioidAndPeriodTwoBulbPixelsAreRenderedAsInsideTheSet() {
+        Fractal fractal = createFractal(300, 1);
+
+        Fractal.RenderedFrame frame = fractal.render();
+
+        assertEquals(0xFF000000, frame.pixels[170]);
+        assertEquals(0xFF000000, frame.pixels[50]);
+        assertNotEquals(0xFF000000, frame.pixels[250]);
+        frame.release();
+    }
+
+    @Test
+    void iterationLimitsAdaptToZoomAndDraftMode() {
+        Fractal fractal = createFractal(2, 2);
+
+        Fractal.RenderedFrame defaultFrame = fractal.render();
+        assertEquals(256, defaultFrame.maxIterations);
+        defaultFrame.release();
+
+        fractal.setDraft(true);
+        Fractal.RenderedFrame draftFrame = fractal.render();
+        assertEquals(164, draftFrame.maxIterations);
+        draftFrame.release();
+
+        fractal.zoomAt(1.0e8, fractal.cx, fractal.cy);
+        Fractal.RenderedFrame zoomedDraftFrame = fractal.render();
+        assertEquals(420, zoomedDraftFrame.maxIterations);
+        zoomedDraftFrame.release();
+
+        fractal.setDraft(false);
+        Fractal.RenderedFrame fullFrame = fractal.render();
+        assertEquals(5000, fullFrame.maxIterations);
+        fullFrame.release();
+    }
+
+    @Test
+    void progressiveFramesAreUpscaledToTheViewportSize() {
+        Fractal fractal = createFractal(9, 7);
+
+        Fractal.RenderedFrame frame = fractal.renderProgressive();
+
+        assertEquals(9, frame.width);
+        assertEquals(7, frame.height);
+        assertEquals(9 * 7, frame.pixels.length);
+        for (int y = 0; y < 4; y++) {
+            for (int x = 0; x < 4; x++) {
+                assertEquals(frame.pixels[0], frame.pixels[y * frame.width + x]);
+            }
+        }
+        frame.release();
+    }
+
+    @Test
+    void renderedBuffersAreReusedOnlyAfterTheirFrameIsReleased() {
+        Fractal fractal = createFractal(2, 2);
+        Fractal.RenderedFrame firstFrame = fractal.render();
+        Fractal.RenderedFrame secondFrame = fractal.render();
+
+        assertNotSame(firstFrame.pixels, secondFrame.pixels);
+        firstFrame.release();
+        Fractal.RenderedFrame thirdFrame = fractal.render();
+        assertSame(firstFrame.pixels, thirdFrame.pixels);
+
+        secondFrame.release();
+        thirdFrame.release();
     }
 }

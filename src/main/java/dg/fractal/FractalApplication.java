@@ -10,23 +10,30 @@ import javafx.scene.image.PixelWriter;
 import javafx.scene.input.MouseButton;
 import javafx.stage.Stage;
 
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.RejectedExecutionException;
 
 public class FractalApplication extends Application {
     private static final int WIDTH = 500;
     private static final int HEIGHT = 500;
+    private static final long RENDER_DEBOUNCE_MILLIS = 30;
 
-    private final AtomicLong renderVersion = new AtomicLong();
-    private final AtomicBoolean renderInProgress = new AtomicBoolean();
+    private final ConcurrentLinkedQueue<Fractal.RenderedFrame> pendingFrames = new ConcurrentLinkedQueue<>();
+    private final Object renderLock = new Object();
+    private final RenderThrottle renderThrottle = new RenderThrottle(this::tryStartRender,
+            RENDER_DEBOUNCE_MILLIS);
     private Canvas canvas;
     private Fractal fractal;
     private PixelWriter pixelWriter;
     private ExecutorService renderExecutor;
     private double lastMouseX;
     private double lastMouseY;
+    private boolean renderInProgress;
+    private boolean renderDue;
+    private volatile boolean stopping;
 
     @Override
     public void start(Stage stage) {
@@ -43,6 +50,8 @@ public class FractalApplication extends Application {
             if (event.getButton() == MouseButton.PRIMARY) {
                 lastMouseX = event.getX();
                 lastMouseY = event.getY();
+                fractal.setDraft(true);
+                requestRender();
             }
         });
         canvas.setOnMouseDragged(event -> {
@@ -52,6 +61,12 @@ public class FractalApplication extends Application {
                 lastMouseX = event.getX();
                 lastMouseY = event.getY();
                 fractal.panPixels(deltaX, deltaY);
+                requestRender();
+            }
+        });
+        canvas.setOnMouseReleased(event -> {
+            if (event.getButton() == MouseButton.PRIMARY) {
+                fractal.setDraft(false);
                 requestRender();
             }
         });
@@ -89,42 +104,109 @@ public class FractalApplication extends Application {
     private void resizeViewport() {
         int width = (int) Math.floor(canvas.getWidth());
         int height = (int) Math.floor(canvas.getHeight());
+        pixelWriter = canvas.getGraphicsContext2D().getPixelWriter();
         if (fractal.resize(width, height)) {
             requestRender();
         }
     }
 
     private void requestRender() {
-        renderVersion.incrementAndGet();
-        if (renderInProgress.compareAndSet(false, true)) {
+        synchronized (renderLock) {
+            renderDue = true;
+        }
+        renderThrottle.request();
+    }
+
+    private void tryStartRender() {
+        synchronized (renderLock) {
+            startRenderIfDue();
+        }
+    }
+
+    private void startRenderIfDue() {
+        if (stopping || !renderDue || renderInProgress || renderExecutor == null || renderExecutor.isShutdown()) {
+            return;
+        }
+
+        renderDue = false;
+        renderInProgress = true;
+        try {
             renderExecutor.execute(this::renderLatest);
+        } catch (RejectedExecutionException ignored) {
+            renderInProgress = false;
         }
     }
 
     private void renderLatest() {
-        while (true) {
-            long version = renderVersion.get();
-            Fractal.RenderedFrame frame = fractal.render();
-            if (version == renderVersion.get()) {
-                Platform.runLater(() -> {
-                    if (version == renderVersion.get()) {
-                        pixelWriter.setPixels(0, 0, frame.width, frame.height,
-                                PixelFormat.getIntArgbInstance(), frame.pixels, 0, frame.width);
-                    }
-                });
-            }
-
-            renderInProgress.set(false);
-            if (version == renderVersion.get() || !renderInProgress.compareAndSet(false, true)) {
+        try {
+            if (stopping) {
                 return;
             }
+            if (!fractal.isDraft()) {
+                paintFrame(fractal.renderProgressive());
+                if (stopping) {
+                    return;
+                }
+            }
+            Fractal.RenderedFrame frame = fractal.render();
+            paintFrame(frame);
+        } catch (CancellationException | RejectedExecutionException ignored) {
+        } finally {
+            synchronized (renderLock) {
+                renderInProgress = false;
+                startRenderIfDue();
+            }
+        }
+    }
+
+    private void paintFrame(Fractal.RenderedFrame frame) {
+        if (stopping) {
+            frame.release();
+            return;
+        }
+
+        pendingFrames.add(frame);
+        if (stopping) {
+            pendingFrames.remove(frame);
+            frame.release();
+            return;
+        }
+
+        try {
+            Platform.runLater(() -> {
+                try {
+                    if (!stopping) {
+                        int width = Math.min(frame.width, (int) Math.floor(canvas.getWidth()));
+                        int height = Math.min(frame.height, (int) Math.floor(canvas.getHeight()));
+                        if (width > 0 && height > 0) {
+                            pixelWriter.setPixels(0, 0, width, height,
+                                    PixelFormat.getIntArgbInstance(), frame.pixels, 0, frame.width);
+                        }
+                    }
+                } finally {
+                    pendingFrames.remove(frame);
+                    frame.release();
+                }
+            });
+        } catch (IllegalStateException ignored) {
+            pendingFrames.remove(frame);
+            frame.release();
         }
     }
 
     @Override
     public void stop() {
+        stopping = true;
+        renderThrottle.close();
         if (renderExecutor != null) {
             renderExecutor.shutdownNow();
         }
+        if (fractal != null) {
+            fractal.close();
+        }
+        for (Fractal.RenderedFrame frame : pendingFrames) {
+            frame.release();
+        }
+        pendingFrames.clear();
     }
 }
